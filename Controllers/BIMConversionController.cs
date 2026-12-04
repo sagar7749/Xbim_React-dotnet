@@ -1,11 +1,10 @@
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
-using Serilog;
+using Microsoft.Extensions.Logging;
 using System;
 using System.Diagnostics;
 using System.IO;
 using System.Threading.Tasks;
-using Xbim.Common;
 using Xbim.Common.Geometry;
 using Xbim.Ifc;
 using Xbim.ModelGeometry.Scene;
@@ -16,85 +15,57 @@ namespace CreateWexBIM.Controllers
     [ApiController]
     public class BIMConversionController : ControllerBase
     {
-        public BIMConversionController()
-        {
-            Log.Logger = new LoggerConfiguration()
-               .Enrich.FromLogContext()
-               .WriteTo.Console()
-               .CreateLogger();
+        // Upload limit for the public demo: Azure free tier has little memory/CPU,
+        // and IIS rejects bodies over ~28.6 MB by default anyway
+        private const long MaxUploadBytes = 25L * 1024 * 1024;
 
-            // set up xBIM logging. It will use your providers.
-            XbimLogging.LoggerFactory.AddSerilog();
+        private readonly ILogger<BIMConversionController> _logger;
+
+        public BIMConversionController(ILogger<BIMConversionController> logger)
+        {
+            _logger = logger;
         }
 
         public class ApiResponse
         {
             public int Status { get; set; }
-            public string Message { get; set; }
-            public string FileName { get; set; }
-            public string FileWithPath { get; set; }
+            public string Message { get; set; } = string.Empty;
         }
 
+        // GET api/bimconversion/health — quick check that the API is up
+        [HttpGet("health")]
+        public IActionResult Health() => Ok(new ApiResponse { Status = 200, Message = "ok" });
+
+        // POST api/bimconversion/convert — upload an .ifc file, get the .wexbim file back.
+        // Stateless: nothing is kept on the server after the response is sent.
         [HttpPost("convert")]
+        [RequestSizeLimit(MaxUploadBytes)]
+        [RequestFormLimits(MultipartBodyLengthLimit = MaxUploadBytes)]
         public async Task<IActionResult> ConvertToWexBim(IFormFile file)
         {
             if (file == null || file.Length == 0)
-            {
-                var errorResponse = new ApiResponse
-                {
-                    Status = 400,
-                    Message = "No file uploaded.",
-                    FileWithPath = string.Empty
-                };
-                return BadRequest(errorResponse);
-            }
+                return BadRequest(new ApiResponse { Status = 400, Message = "No file uploaded." });
 
-            // Get the root directory of the project
-            string rootDirectory = Directory.GetCurrentDirectory();
+            if (!string.Equals(Path.GetExtension(file.FileName), ".ifc", StringComparison.OrdinalIgnoreCase))
+                return BadRequest(new ApiResponse { Status = 400, Message = "Only .ifc files are supported." });
 
-            // Move one level up to the parent directory
-            string parentDirectory = Directory.GetParent(rootDirectory).FullName;
-
-            // Define the specific folder in the parent directory
-            string targetFolder = "ConvertedFiles";
-            string targetFolderPath = Path.Combine(parentDirectory, "Xbim-react","public",targetFolder);
-
-            // Ensure the folder exists
-            Directory.CreateDirectory(targetFolderPath);
-
-            // Define the file paths for temporary and output files in the target folder
-            string tempFileName = Path.GetFileNameWithoutExtension(Path.GetTempFileName()) + ".ifc";
-            string tempFilePath = Path.Combine(targetFolderPath, tempFileName);
-
-            string wexBimFilename = string.Empty;
+            string workDir = Path.Combine(Path.GetTempPath(), "xbim-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(workDir);
+            string ifcPath = Path.Combine(workDir, "model.ifc");
+            string wexBimPath = Path.Combine(workDir, "model.wexbim");
 
             try
             {
-                // Save the uploaded file to the temporary file path
-                using (var stream = new FileStream(tempFilePath, FileMode.Create, FileAccess.Write, FileShare.None))
+                using (var stream = new FileStream(ifcPath, FileMode.Create, FileAccess.Write, FileShare.None))
                 {
                     await file.CopyToAsync(stream);
                 }
 
-                if (!System.IO.File.Exists(tempFilePath))
-                {
-                    var errorResponse = new ApiResponse
-                    {
-                        Status = 404,
-                        Message = "File not found.",
-                        FileWithPath = string.Empty
-                    };
-                    return NotFound(errorResponse);
-                }
-
-                Console.WriteLine($"File name: {tempFilePath}");
-                Console.WriteLine($"File size: {new FileInfo(tempFilePath).Length / 1e6:N}MB");
-
+                _logger.LogInformation("Converting {Name} ({SizeMb:N2} MB)", file.FileName, file.Length / 1e6);
                 var stopwatch = Stopwatch.StartNew();
-                using (var model = IfcStore.Open(tempFilePath, null, -1))
-                {
-                    Console.WriteLine("Creating wexBIM file from IFC model.");
 
+                using (var model = IfcStore.Open(ifcPath, null, -1))
+                {
                     try
                     {
                         var context = new Xbim3DModelContext(model);
@@ -102,67 +73,34 @@ namespace CreateWexBIM.Controllers
                     }
                     catch (Exception ex)
                     {
-                        Console.WriteLine("Exception during context creation: " + ex.Message);
-                        var errorResponse = new ApiResponse
-                        {
-                            Status = 500,
-                            Message = "Failed to create 3D context.",
-                            FileWithPath = string.Empty
-                        };
-                        return StatusCode(500, errorResponse);
+                        _logger.LogError(ex, "3D context creation failed");
+                        return StatusCode(500, new ApiResponse { Status = 500, Message = "Failed to create 3D context." });
                     }
 
-                    IVector3D translation = null;
-
-                    // Define the file path for the wexBIM file in the target folder
-                    wexBimFilename = Path.ChangeExtension(Path.Combine(targetFolderPath, Path.GetFileNameWithoutExtension(tempFileName)), "wexbim");
-
-                    using (var wexBimFile = System.IO.File.Create(wexBimFilename))
-                    using (var wexBimBinaryWriter = new BinaryWriter(wexBimFile))
+                    IVector3D? translation = null;
+                    using (var wexBimFile = System.IO.File.Create(wexBimPath))
+                    using (var writer = new BinaryWriter(wexBimFile))
                     {
-                        model.SaveAsWexBim(wexBimBinaryWriter, null, translation); // Try without translation first
-                        wexBimBinaryWriter.Close();
+                        model.SaveAsWexBim(writer, null, translation);
                     }
-
-                    stopwatch.Stop();
-                    Console.WriteLine($"Processing completed in {stopwatch.ElapsedMilliseconds / 1e3:N}s");
-                    Console.WriteLine($"Saved file: {wexBimFilename}");
-
-                    var successResponse = new ApiResponse
-                    {
-                        Status = 200,
-                        Message = "File conversion successful.",
-                        FileName = Path.GetFileName(wexBimFilename),
-                        FileWithPath = wexBimFilename
-                    };
-                    return Ok(successResponse);
                 }
+
+                stopwatch.Stop();
+                _logger.LogInformation("Converted in {Seconds:N2}s", stopwatch.ElapsedMilliseconds / 1e3);
+
+                byte[] bytes = await System.IO.File.ReadAllBytesAsync(wexBimPath);
+                string downloadName = Path.GetFileNameWithoutExtension(file.FileName) + ".wexbim";
+                return File(bytes, "application/octet-stream", downloadName);
             }
             catch (Exception ex)
             {
-                var errorResponse = new ApiResponse
-                {
-                    Status = 500,
-                    Message = $"Internal server error: {ex.Message}",
-                    FileWithPath = string.Empty
-                };
-                return StatusCode(500, errorResponse);
+                _logger.LogError(ex, "Conversion failed");
+                return StatusCode(500, new ApiResponse { Status = 500, Message = "Conversion failed: " + ex.Message });
             }
             finally
             {
-                // Clean up temporary files
-                Console.WriteLine($"Clean up temporary files: {tempFilePath}");
-                Console.WriteLine($"Clean up wexBimFilename files: {wexBimFilename}");
-
-                if (System.IO.File.Exists(tempFilePath))
-                {
-                    System.IO.File.Delete(tempFilePath);
-                }
-                // Optionally delete the wexBim file after returning the response
-                // if (System.IO.File.Exists(wexBimFilename))
-                // {
-                //     System.IO.File.Delete(wexBimFilename);
-                // }
+                try { Directory.Delete(workDir, true); }
+                catch (Exception ex) { _logger.LogWarning(ex, "Could not delete {Dir}", workDir); }
             }
         }
     }

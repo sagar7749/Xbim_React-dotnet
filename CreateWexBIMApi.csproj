@@ -6,6 +6,17 @@
     <ImplicitUsings>enable</ImplicitUsings>
   </PropertyGroup>
 
+  <!--
+    Azure App Service no longer offers a .NET 8 runtime stack, so when the app is
+    built on Azure (WEBSITE_SITE_NAME is set there) publish it self-contained with
+    the .NET 8 runtime included. Local builds are not affected.
+  -->
+  <PropertyGroup Condition="'$(WEBSITE_SITE_NAME)' != ''">
+    <RuntimeIdentifier>win-x86</RuntimeIdentifier>
+    <SelfContained>true</SelfContained>
+    <AspNetCoreHostingModel>OutOfProcess</AspNetCoreHostingModel>
+  </PropertyGroup>
+
   <ItemGroup>
     <PackageReference Include="Microsoft.AspNetCore.OpenApi" Version="8.0.8" />
     <PackageReference Include="Serilog.AspNetCore" Version="8.0.2" />

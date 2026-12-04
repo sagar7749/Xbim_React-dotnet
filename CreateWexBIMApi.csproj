@@ -26,6 +26,21 @@
     <PackageReference Include="Xbim.Essentials" Version="6.0.445" />
     <PackageReference Include="Xbim.Ifc" Version="6.0.445" />
     <PackageReference Include="Xbim.Geometry" Version="5.1.437" />
+    <!-- Referenced directly only to get $(PkgXbim_Geometry_Engine_Interop) for the publish step below -->
+    <PackageReference Include="Xbim.Geometry.Engine.Interop" Version="5.1.437" GeneratePathProperty="true" />
   </ItemGroup>
+
+  <!--
+    The native geometry engines (Xbim.Geometry.Engine32/64.dll) are copied to bin/ on
+    build by the package's targets, but not to the publish folder. Without them every
+    conversion fails with "Failed to create 3D context" on the server.
+  -->
+  <Target Name="PublishXbimGeometryEngines" AfterTargets="Publish">
+    <ItemGroup>
+      <_XbimEngine Include="$(PkgXbim_Geometry_Engine_Interop)\build\net472\Xbim.Geometry.Engine32.dll;$(PkgXbim_Geometry_Engine_Interop)\build\net472\Xbim.Geometry.Engine64.dll" />
+    </ItemGroup>
+    <Copy SourceFiles="@(_XbimEngine)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+    <Message Importance="high" Text="xBIM engines copied to publish: @(_XbimEngine->'%(Filename)%(Extension)')" />
+  </Target>
 
 </Project>

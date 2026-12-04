@@ -74,7 +74,7 @@ namespace CreateWexBIM.Controllers
                     catch (Exception ex)
                     {
                         _logger.LogError(ex, "3D context creation failed");
-                        return StatusCode(500, new ApiResponse { Status = 500, Message = "Failed to create 3D context." });
+                        return StatusCode(500, new ApiResponse { Status = 500, Message = "Failed to create 3D context: " + ex.GetBaseException().Message });
                     }
 
                     IVector3D? translation = null;
